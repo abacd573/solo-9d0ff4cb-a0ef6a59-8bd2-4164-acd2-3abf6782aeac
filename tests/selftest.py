@@ -25,6 +25,21 @@ def probe(body):
         return json.loads(resp.read())
 
 
+def api(method, path, body=None, allow_error=False):
+    """通用 JSON API 调用；allow_error 时返回 (status, body)。"""
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        BASE + path, data=data,
+        headers={"Content-Type": "application/json"}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        if not allow_error:
+            raise
+        return e.code, json.loads(e.read())
+
+
 def check(name, cond, detail=""):
     mark = "PASS" if cond else "FAIL"
     print(f"  [{mark}] {name}" + (f" — {detail}" if detail and not cond else ""))
@@ -108,7 +123,90 @@ check("NOOP 只发一次且沿首选", r["noop"]["sent"] and r["noop"]["relay"] 
       str(r["noop"]))
 check("首选连接已释放", r["relays"]["a"]["closed"] is True)
 
-# ⑥ 中继侧计数核对：accepted 与 closed 最终相等（无泄漏）。
+# ⑥ 回程停顿演练：暂停期间半关闭，恢复后按序收齐应答再读到 EOF
+print("\n== ⑥ 回程停顿演练（暂停中半关闭 + 恢复）==")
+st, r = api("POST", "/api/drill/end")  # 清理残留
+st, r = api("POST", "/api/drill/start", {"response_delay": 0.05})
+check("演练启动并经转发器收齐问候",
+      st == 200 and r["drill"]["received"][0]["code"] == 220
+      and len(r["drill"]["received"][0]["lines"]) >= 3, str(r)[:200])
+
+st, r = api("POST", "/api/drill/pause")
+check("暂停回程返回确认", st == 200 and r["paused"] is True)
+check("暂停确认事件已记录",
+      any("回程已暂停" in e["msg"] for e in r["events"]))
+
+for cmd in ("NOOP", "EHLO", "NOOP"):
+    st, _ = api("POST", "/api/drill/send", {"command": cmd})
+    check(f"暂停期间发送 {cmd} 成功", st == 200)
+time.sleep(0.8)
+st, r = api("GET", "/api/drill/status")
+d = r["drill"]
+check("暂停期间客户端收不到新应答（仅问候）", len(d["received"]) == 1, str(d["received"]))
+check("回包进入有界积压", d["backlog_len"] >= 3 and d["backlog_len"] <= d["backlog_limit"])
+check("去程命令按序记录",
+      [c["command"] for c in d["commands"]] == ["NOOP", "EHLO", "NOOP"])
+
+st, r = api("POST", "/api/drill/half-close")
+check("半关闭成功并透传到中继",
+      st == 200 and r["client_half_closed_at"] is not None
+      and r["relay_half_closed_at"] is not None, str(r)[:200])
+st, _ = api("POST", "/api/drill/send", {"command": "NOOP"}, allow_error=True)
+check("半关闭后再发命令被 409 拒绝", st == 409, f"got {st}")
+
+st, r = api("POST", "/api/drill/resume")
+check("恢复回程成功", st == 200 and r["paused"] is False)
+for _ in range(50):  # 等排空与 EOF，最多 10s
+    time.sleep(0.2)
+    st, r = api("GET", "/api/drill/status")
+    d = r["drill"]
+    if d["client_eof_at"] is not None:
+        break
+codes = [x["code"] for x in d["received"]]
+check("应答按序收齐（220 + 三个 250）", codes == [220, 250, 250, 250], str(codes))
+ts = [x["t"] for x in d["received"]]
+check("EOF 排在全部应答之后",
+      d["client_eof_at"] is not None and d["client_eof_at"] >= ts[-1], str(d["client_eof_at"]))
+check("积压已排空", d["backlog_len"] == 0)
+api("POST", "/api/drill/end")
+st, r = api("GET", "/api/drill/status")
+check("结束后演练状态清空", r == {"state": "none"}, str(r))
+
+# ⑦ 回程积压上限：压满有界队列，验证背压不丢包、恢复后全收齐
+print("\n== ⑦ 回程积压上限/背压 ==")
+st, r = api("POST", "/api/drill/start", {"response_delay": 0.0})
+limit = r["drill"]["backlog_limit"]
+api("POST", "/api/drill/pause")
+N = limit + 36
+for i in range(N):
+    st, _ = api("POST", "/api/drill/send", {"command": "NOOP"})
+    if st != 200:
+        check(f"{N} 条 NOOP 全部发送成功", False, f"第 {i} 条失败 status={st}")
+        break
+else:
+    check(f"{N} 条 NOOP 全部发送成功", True)
+time.sleep(1.5)
+st, r = api("GET", "/api/drill/status")
+d = r["drill"]
+check("积压高水位触顶（背压不丢包）", d["backlog_high_water"] >= limit,
+      f"high={d['backlog_high_water']} limit={limit}")
+check("触顶事件已记录", any("积压达到上限" in e["msg"] for e in d["events"]))
+api("POST", "/api/drill/half-close")
+api("POST", "/api/drill/resume")
+for _ in range(75):
+    time.sleep(0.2)
+    st, r = api("GET", "/api/drill/status")
+    d = r["drill"]
+    if d["client_eof_at"] is not None:
+        break
+codes = [x["code"] for x in d["received"]]
+check(f"恢复后 {N+1} 条应答全部按序收齐（无丢包）",
+      codes == [220] + [250] * N, f"实得 {len(codes)} 条")
+check("EOF 收尾且积压归零",
+      d["client_eof_at"] is not None and d["backlog_len"] == 0)
+api("POST", "/api/drill/end")
+
+# ⑧ 中继侧计数核对：accepted 与 closed 最终相等（无泄漏）。
 # 探测端关闭连接后，中继侧会话协程察觉 EOF/RST 需要一点时间
 # （场景④的中继还在 greeting_delay 里睡眠），这里轮询等待其收敛。
 def relay_states():

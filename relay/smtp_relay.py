@@ -29,6 +29,8 @@ STATS = {
     "reset": 0,      # 主动 RST 的次数
     "greeted": 0,    # 完整发出问候的次数
     "noop": 0,       # 收到 NOOP 的次数
+    "ehlo": 0,       # 收到 EHLO/HELO 的次数
+    "eof": 0,        # 读到客户端半关闭（write_eof/EOF）的次数
     "closed": 0,     # 会话结束（连接释放）次数
 }
 
@@ -84,6 +86,10 @@ async def smtp_session(reader: asyncio.StreamReader,
         while True:
             line = await reader.readline()
             if not line:
+                # 客户端半关闭了写端（发完即关）：记录但保持本端读侧，
+                # 转发器恢复回程后客户端仍应先收齐已应答的回包再读到 EOF。
+                STATS["eof"] += 1
+                log("收到客户端半关闭（读侧 EOF）")
                 break
             cmd = line.decode("utf-8", "replace").strip()
             if not cmd:
@@ -96,6 +102,7 @@ async def smtp_session(reader: asyncio.StreamReader,
                 STATS["noop"] += 1
                 writer.write(b"250 OK\r\n")
             elif verb in ("EHLO", "HELO"):
+                STATS["ehlo"] += 1
                 writer.write(f"250-{NAME}.test\r\n250 PIPELINING\r\n".encode())
             elif verb == "QUIT":
                 writer.write(b"221 Bye\r\n")

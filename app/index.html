@@ -119,6 +119,53 @@
     <div class="card" id="stats"></div>
     <p class="muted">注：计数为探测结束时刻的快照；中继侧会话协程察觉断开略有延迟，"已释放"可能稍后几秒才与"接受连接"对齐。</p>
   </section>
+
+  <section class="panel">
+    <h2>回程停顿演练（模拟告警探针发完即关写端）</h2>
+    <p class="muted">
+      应用内置 TCP 转发器：模拟客户端 → 转发器 → 首选 relay-a。收齐问候后可暂停回程
+      （转发器停止向客户端写新回包，回包进有界积压，队满即对中继背压不丢包），
+      期间反复发 <code>NOOP</code>/<code>EHLO</code>、半关闭客户端写端（转发器透传 FIN 给中继），
+      再恢复回程：客户端先按序收齐全部应答，最后读到 EOF。
+    </p>
+    <div class="row">
+      <label>中继应答延迟(秒)
+        <input type="number" id="drill_delay" step="0.05" min="0" max="10" value="0.05">
+      </label>
+      <button id="drill_start" class="primary">开始演练（转发连接首选中继）</button>
+      <button id="drill_end" disabled>结束演练并释放两端连接</button>
+      <span id="drill_busy" class="muted"></span>
+    </div>
+    <div class="row" id="drill_controls">
+      <button id="drill_pause" disabled>暂停回程</button>
+      <button id="drill_resume" disabled>恢复回程</button>
+      <button id="drill_noop" disabled>发送 NOOP</button>
+      <button id="drill_ehlo" disabled>发送 EHLO</button>
+      <button id="drill_half" disabled>半关闭客户端写端</button>
+    </div>
+    <div id="drill_view" class="hidden" style="margin-top:14px">
+      <div class="grid">
+        <div class="card">
+          <h3>转发状态</h3>
+          <dl class="kv" id="drill_state"></dl>
+        </div>
+        <div class="card">
+          <h3>中继侧（relay-a）计数</h3>
+          <div id="drill_relay_stats" class="muted">—</div>
+        </div>
+      </div>
+      <h3>模拟客户端实际收到的应答</h3>
+      <table id="drill_replies">
+        <thead><tr><th style="width:110px">相对时间(s)</th><th style="width:80px">代码</th><th>应答原文</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <h3>事件时间线（去程半关闭透传 / 暂停确认 / 恢复 / EOF）</h3>
+      <table id="drill_events">
+        <thead><tr><th style="width:110px">相对时间(s)</th><th>事件</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
 </main>
 
 <script>
@@ -237,6 +284,156 @@ $("run").addEventListener("click", async () => {
     $("busy").textContent = "";
   }
 });
+
+/* ---------------- 回程停顿演练 ---------------- */
+let drillTimer = null;
+
+async function drillApi(path, body) {
+  const opts = { method: "POST", headers: { "Content-Type": "application/json" } };
+  if (body) opts.body = JSON.stringify(body);
+  const resp = await fetch(path, opts);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.detail || resp.statusText);
+  return data;
+}
+
+function setDrillButtons(d) {
+  const live = !!d && !d.ended;
+  const paused = !!d && d.paused;
+  const halfClosed = !!d && d.client_half_closed_at !== null;
+  $("drill_start").disabled = live;
+  $("drill_end").disabled = !live;
+  $("drill_pause").disabled = !live || paused;
+  $("drill_resume").disabled = !live || !paused;
+  // 暂停期间允许继续发命令（验证去程仍按序转发）；半关闭后禁止再发
+  $("drill_noop").disabled = !live || halfClosed;
+  $("drill_ehlo").disabled = !live || halfClosed;
+  $("drill_half").disabled = !live || halfClosed;
+}
+
+function fmtTs(v) { return v === null || v === undefined ? "—" : v.toFixed(3) + "s"; }
+
+function renderDrillState(d) {
+  const rows = [
+    ["回程状态", d.paused ? '<span class="bad">已暂停（新回包进积压）</span>'
+                           : '<span class="ok">运行中</span>'],
+    ["积压上限", d.backlog_limit + " 条"],
+    ["当前积压", `${d.backlog_len} 条 / ${d.backlog_bytes} 字节`],
+    ["积压高水位", d.backlog_high_water + " 条"
+      + (d.backlog_high_water >= d.backlog_limit ? '（触顶，背压不丢包）' : "")],
+    ["已发命令", d.commands.map((c) => `${esc(c.command)}@${c.t.toFixed(2)}s`).join("，") || "—"],
+    ["客户端半关闭", d.client_half_closed_at !== null
+      ? `<span class="ok">已半关闭 @ ${fmtTs(d.client_half_closed_at)}</span>` : "未半关闭"],
+    ["半关闭透传中继", d.relay_half_closed_at !== null
+      ? `<span class="ok">FIN 已转发 @ ${fmtTs(d.relay_half_closed_at)}</span>`
+      : (d.client_half_closed_at !== null ? '<span class="bad">透传中…</span>' : "—")],
+    ["客户端收到 EOF", d.client_eof_at !== null
+      ? `<span class="ok">是 @ ${fmtTs(d.client_eof_at)}</span>` : "尚未读到"],
+    ["链路异常", d.fatal ? `<span class="bad">${esc(d.fatal)}</span>` : "无"],
+  ];
+  $("drill_state").innerHTML =
+    rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("");
+}
+
+function renderDrillReplies(d) {
+  document.querySelector("#drill_replies tbody").innerHTML = d.received.map((r) =>
+    `<tr><td>${r.t.toFixed(3)}</td><td>${r.code}</td>
+     <td><pre style="margin:0">${esc(r.lines.join("\n"))}</pre></td></tr>`).join("")
+    + (d.client_eof_at !== null
+      ? `<tr><td>${d.client_eof_at.toFixed(3)}</td><td>EOF</td>
+         <td><span class="ok">客户端读侧收到 EOF（排在全部应答之后）</span></td></tr>`
+      : "");
+}
+
+function renderDrillEvents(d) {
+  document.querySelector("#drill_events tbody").innerHTML = d.events
+    .map((e) => `<tr><td>${e.t.toFixed(3)}</td><td>${esc(e.msg)}</td></tr>`).join("");
+}
+
+async function refreshDrillStats() {
+  try {
+    const resp = await fetch("/api/relay-state");
+    const data = await resp.json();
+    const s = data && data.a ? data.a.stats : null;
+    $("drill_relay_stats").innerHTML = s
+      ? `接受连接 ${s.accepted}，问候 ${s.greeted}，NOOP ${s.noop}，EHLO ${s.ehlo}，
+         读到半关闭 EOF ${s.eof}，已释放 ${s.closed}`
+      : "未取到";
+  } catch (e) { /* 轮询失败忽略，下轮再试 */ }
+}
+
+function renderDrill(d) {
+  $("drill_view").classList.remove("hidden");
+  setDrillButtons(d);
+  renderDrillState(d);
+  renderDrillReplies(d);
+  renderDrillEvents(d);
+  refreshDrillStats();
+}
+
+async function drillAction(btnId, path, body) {
+  const btn = $(btnId);
+  btn.disabled = true;
+  $("drill_busy").textContent = "处理中……";
+  try {
+    const data = await drillApi(path, body);
+    renderDrill(data);
+  } catch (e) {
+    alert("操作失败：" + e.message);
+    await pollDrillOnce();
+  } finally {
+    $("drill_busy").textContent = "";
+  }
+}
+
+async function pollDrillOnce() {
+  try {
+    const data = await (await fetch("/api/drill/status")).json();
+    if (data.state === "active") {
+      renderDrill(data.drill);
+      if (data.drill.ended) stopDrillPolling();
+      return data.drill;
+    }
+    stopDrillPolling();
+    setDrillButtons(null);
+  } catch (e) { /* 忽略瞬时失败 */ }
+  return null;
+}
+
+function startDrillPolling() {
+  stopDrillPolling();
+  drillTimer = setInterval(pollDrillOnce, 800);
+}
+function stopDrillPolling() {
+  if (drillTimer) { clearInterval(drillTimer); drillTimer = null; }
+}
+
+$("drill_start").addEventListener("click", () =>
+  drillAction("drill_start", "/api/drill/start",
+              { response_delay: num("drill_delay") }));
+$("drill_pause").addEventListener("click", () =>
+  drillAction("drill_pause", "/api/drill/pause"));
+$("drill_resume").addEventListener("click", () =>
+  drillAction("drill_resume", "/api/drill/resume"));
+$("drill_noop").addEventListener("click", () =>
+  drillAction("drill_noop", "/api/drill/send", { command: "NOOP" }));
+$("drill_ehlo").addEventListener("click", () =>
+  drillAction("drill_ehlo", "/api/drill/send", { command: "EHLO" }));
+$("drill_half").addEventListener("click", () =>
+  drillAction("drill_half", "/api/drill/half-close"));
+$("drill_end").addEventListener("click", async () => {
+  try {
+    await drillApi("/api/drill/end");
+  } catch (e) { alert(e.message); }
+  stopDrillPolling();
+  setDrillButtons(null);
+  $("drill_busy").textContent = "演练已结束，两端连接已释放";
+  await refreshDrillStats();
+});
+
+// 进入页面时若服务端残留演练，自动接管展示
+pollDrillOnce().then((d) => { if (d) startDrillPolling(); });
+$("drill_start").addEventListener("click", startDrillPolling);
 </script>
 </body>
 </html>
